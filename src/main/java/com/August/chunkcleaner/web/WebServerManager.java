@@ -43,6 +43,11 @@ public class WebServerManager {
     private final Map<String, ConcurrentHashMap<Long, RegionChunkData>> pendingRegionBatches = new ConcurrentHashMap<>();
     private final Object sseFlushLock = new Object();
     private volatile long lastHeartbeatMs = 0L;
+    private volatile long lastPlayersMs = 0L;
+
+    /** Last known position of each online player (and Lophine/Leaves bot), refreshed on the player's own thread. */
+    private record PlayerPos(String name, String world, double x, double z, int viewDistance, boolean bot) {}
+    private final Map<UUID, PlayerPos> playerPositions = new ConcurrentHashMap<>();
 
     private static class IpAttempt {
         int count = 0;
@@ -186,7 +191,7 @@ public class WebServerManager {
         IpAttempt att = failedAttempts.computeIfAbsent(clientIp, _ -> new IpAttempt());
         synchronized (att) {
             att.count++;
-            if (att.count >= 5) {
+            if (att.count >= 20) { // the 128-bit token cannot be guessed; this only stops floods
                 att.blockedUntil = now + 15 * 60 * 1000L;
                 plugin.getLogger().warning("IP " + clientIp + " временно заблокирован на 15 минут за попытки подбора токена Web UI.");
             }
@@ -430,6 +435,20 @@ public class WebServerManager {
                 broadcastStatus();
                 sendResponse(exchange, 200, "application/json", "{\"status\":\"ok\",\"action\":\"clear_map\"}");
             }
+            case "set_deletion" -> {
+                String mode = extractJsonStringField(body, "mode");
+                if (mode == null || !(mode.equalsIgnoreCase("preview") || mode.equalsIgnoreCase("delete"))) {
+                    sendResponse(exchange, 400, "application/json", "{\"error\":\"mode must be preview or delete\"}");
+                    return;
+                }
+                if (!mode.equalsIgnoreCase(config.getDeletionMode()) && processor.isRunning() && !processor.isDryRunCurrent()) {
+                    processor.stopAllTasks(); // a running preview never turns into a deletion by itself
+                }
+                config.setDeletionMode(mode);
+                plugin.getLogger().info("Deletion mode set to " + config.getDeletionMode() + " from the web map");
+                broadcastStatus();
+                sendResponse(exchange, 200, "application/json", "{\"status\":\"ok\",\"deletionMode\":\"" + config.getDeletionMode() + "\"}");
+            }
             case "shutdown" -> {
                 sendResponse(exchange, 200, "application/json", "{\"status\":\"ok\",\"action\":\"shutdown\"}");
                 plugin.getServer().getAsyncScheduler().runDelayed(plugin, _ -> stop(), 500, TimeUnit.MILLISECONDS);
@@ -455,6 +474,13 @@ public class WebServerManager {
             flushPendingBatchesNow();
 
             long now = System.currentTimeMillis();
+            if (now - lastPlayersMs >= 1000L) {
+                lastPlayersMs = now;
+                if (!sseClients.isEmpty()) {
+                    refreshPlayerPositions();
+                    broadcastPlayers();
+                }
+            }
             if (now - lastHeartbeatMs >= 15000L) {
                 lastHeartbeatMs = now;
 
@@ -478,6 +504,72 @@ public class WebServerManager {
                 }
             }
         }, SSE_BATCH_INTERVAL_MS, SSE_BATCH_INTERVAL_MS, TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * Collects online players plus Lophine/Leaves bots (found by reflection, the API is not on every server).
+     * Each position is read on the player's own region thread (Folia entity scheduler); the snapshot sent to the
+     * browser is therefore at most about a second old.
+     */
+    private void refreshPlayerPositions() {
+        Map<UUID, org.bukkit.entity.Player> online = new HashMap<>();
+        Set<UUID> bots = new HashSet<>();
+        for (org.bukkit.entity.Player p : plugin.getServer().getOnlinePlayers()) {
+            online.put(p.getUniqueId(), p);
+        }
+        try {
+            Object manager = org.bukkit.Bukkit.class.getMethod("getBotManager").invoke(null);
+            Object list = manager.getClass().getMethod("getBots").invoke(manager);
+            if (list instanceof Collection<?> c) {
+                for (Object o : c) {
+                    if (o instanceof org.bukkit.entity.Player p) {
+                        online.put(p.getUniqueId(), p);
+                        bots.add(p.getUniqueId());
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            // not a Leaves/Lophine server
+        }
+
+        playerPositions.keySet().removeIf(id -> !online.containsKey(id));
+        for (Map.Entry<UUID, org.bukkit.entity.Player> e : online.entrySet()) {
+            UUID id = e.getKey();
+            org.bukkit.entity.Player p = e.getValue();
+            boolean bot = bots.contains(id);
+            try {
+                p.getScheduler().run(plugin, _ -> {
+                    org.bukkit.Location l = p.getLocation();
+                    int vd;
+                    try {
+                        vd = p.getViewDistance();
+                    } catch (Throwable t) {
+                        vd = l.getWorld().getViewDistance();
+                    }
+                    playerPositions.put(id, new PlayerPos(p.getName(), l.getWorld().getName(), l.getX(), l.getZ(), vd, bot));
+                }, () -> playerPositions.remove(id));
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void broadcastPlayers() {
+        StringBuilder sb = new StringBuilder(64 + playerPositions.size() * 96);
+        sb.append("{\"players\":[");
+        boolean first = true;
+        for (PlayerPos p : playerPositions.values()) {
+            if (!first) sb.append(',');
+            first = false;
+            sb.append("{\"n\":\"").append(escapeJson(p.name()))
+                    .append("\",\"w\":\"").append(escapeJson(p.world()))
+                    .append("\",\"x\":").append(String.format(Locale.US, "%.1f", p.x()))
+                    .append(",\"z\":").append(String.format(Locale.US, "%.1f", p.z()))
+                    .append(",\"vd\":").append(p.viewDistance())
+                    .append(",\"bot\":").append(p.bot())
+                    .append('}');
+        }
+        sb.append("]}");
+        broadcastSse("players", sb.toString());
     }
 
     public void queueRegionUpdate(String world, int regX, int regZ, RegionChunkData data) {
@@ -586,7 +678,8 @@ public class WebServerManager {
         boolean running = processor != null && processor.isRunning();
         boolean dryRun = processor != null && processor.isDryRunCurrent();
         String phase = processor != null ? processor.getCurrentPhase() : "IDLE";
-        String state = !running ? "IDLE" : ("QUICK_MAP".equals(phase) ? "MAPPING" : (dryRun ? "SCANNING" : "CLEANING"));
+        String state = !running ? "IDLE" : ("QUICK_MAP".equals(phase) ? "MAPPING"
+                : (dryRun ? "SCANNING" : ("PREVIEW".equals(phase) ? "PREVIEW" : "CLEANING")));
 
         long cycleDeleted = processor != null ? (processor.isDryRunCurrent() ? 0 : processor.getCurrentCycleDeleted()) : 0;
 
@@ -596,6 +689,7 @@ public class WebServerManager {
                 .append("\"phase\":\"").append(phase).append("\",")
                 .append("\"isRunning\":").append(running).append(',')
                 .append("\"isDryRun\":").append(dryRun).append(',')
+                .append("\"deletionMode\":\"").append(config.getDeletionMode()).append("\",")
                 .append("\"totalKept\":").append(tracker.getGlobalKept()).append(',')
                 .append("\"totalCandidates\":").append(tracker.getGlobalCandidates()).append(',')
                 .append("\"totalDeleted\":").append(cycleDeleted).append(',')
